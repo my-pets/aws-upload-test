@@ -1,0 +1,114 @@
+service: aws-upload-test
+frameworkVersion: '3'
+
+provider:
+  name: aws
+  runtime: nodejs20.x
+  region: eu-central-1
+  stage: dev
+
+  environment:
+    UPLOADS_BUCKET: aws-upload-test-uploads-dev
+    UPLOADS_TABLE: UploadsTable-dev
+    UPLOADS_QUEUE_URL: !Ref UploadQueue
+
+  iamRoleStatements:
+    # DynamoDB
+    - Effect: Allow
+      Action:
+        - dynamodb:PutItem
+        - dynamodb:GetItem
+        - dynamodb:UpdateItem
+      Resource:
+        - arn:aws:dynamodb:${self:provider.region}:*:table/UploadsTable-dev
+
+    # S3
+    - Effect: Allow
+      Action:
+        - s3:GetObject
+        - s3:PutObject
+      Resource:
+        - arn:aws:s3:::aws-upload-test-uploads-dev/*
+
+    # SQS (for Lambda)
+    - Effect: Allow
+      Action:
+        - sqs:ReceiveMessage
+        - sqs:DeleteMessage
+        - sqs:GetQueueAttributes
+      Resource:
+        - !GetAtt UploadQueue.Arn
+
+functions:
+  createUpload:
+    handler: src/createUpload.handler
+    events:
+      - http:
+          path: uploads
+          method: post
+
+  getUploadStatus:
+    handler: src/getUploadStatus.handler
+    events:
+      - http:
+          path: uploads/{uploadId}
+          method: get
+
+  processUpload:
+    handler: src/processUpload.handler
+    events:
+      - sqs:
+          arn: !GetAtt UploadQueue.Arn
+          batchSize: 1
+
+resources:
+  Resources:
+
+    UploadQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: UploadQueue-dev
+
+    UploadsBucket:
+      Type: AWS::S3::Bucket
+      DependsOn: S3ToSQSQueuePolicy
+      Properties:
+        BucketName: aws-upload-test-uploads-dev
+        NotificationConfiguration:
+          QueueConfigurations:
+            - Event: s3:ObjectCreated:*
+              Queue: !GetAtt UploadQueue.Arn
+              Filter:
+                S3Key:
+                  Rules:
+                    - Name: prefix
+                      Value: uploads/
+
+    S3ToSQSQueuePolicy:
+      Type: AWS::SQS::QueuePolicy
+      Properties:
+        Queues:
+          - !Ref UploadQueue
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: s3.amazonaws.com
+              Action: sqs:SendMessage
+              Resource: !GetAtt UploadQueue.Arn
+              Condition:
+                ArnEquals:
+                  aws:SourceArn: !Sub arn:aws:s3:::${self:provider.environment.UPLOADS_BUCKET}
+
+    UploadsTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: UploadsTable-dev
+        AttributeDefinitions:
+          - AttributeName: uploadId
+            AttributeType: S
+        KeySchema:
+          - AttributeName: uploadId
+            KeyType: HASH
+        BillingMode: PAY_PER_REQUEST
